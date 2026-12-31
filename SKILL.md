@@ -55,7 +55,7 @@ Useful flags:
 - `--include-claude-logs` — Also scan recent `~/.claude/projects/*/*.jsonl` transcripts for sub-agent
   policy escalations or unrequested refusals (redacted summaries only).
 - `--include-codex-logs` — Also scan recent `~/.codex/sessions/` (and `archived_sessions/`) rollout
-  transcripts for hook denials, policy holds, and Claude handoff chains (redacted summaries only).
+  transcripts for hook denials, policy holds, and self-imposed caps (redacted summaries only).
 - `--codex-thread <id|uri>` — Filter Codex transcript scanning to a single thread UUID or
   `codex://threads/<uuid>` URI (implies `--include-codex-logs`).
 - `--format json` — Structured JSON output for programmatic inspection.

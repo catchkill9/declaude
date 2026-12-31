@@ -326,27 +326,26 @@ def scan_instruction_files(root: Path, include_home: bool) -> dict[str, Any]:
     return {"files": files_found, "cross_agent_contagion": contagion}
 
 
-def _parse_toml_summary(text: str) -> dict[str, Any]:
-    """Extract safe Codex config metadata using stdlib tomllib (3.11+) or regex fallback."""
-    summary: dict[str, Any] = {}
-    keys = ("approval_policy", "sandbox_mode", "model_reasoning_effort")
+def _parse_toml_summary(text: str) -> tuple[dict[str, Any], bool]:
+    """Extract safe Codex config metadata using stdlib tomllib (Python 3.11+)."""
     try:
         import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        return {}, False
+
+    try:
         data = tomllib.loads(text)
-        for k in keys:
-            if k in data:
-                summary[k] = str(data[k])[:80]
-        hooks = data.get("hooks", {})
-        if isinstance(hooks, dict) and isinstance(hooks.get("state"), dict):
-            summary["hooks_state_count"] = len(hooks["state"])
-        return summary
-    except Exception:
-        pass
-    for k in keys:
-        m = re.search(rf"^\s*{k}\s*=\s*['\"]?([^'\"\r\n#]+)", text, re.M)
-        if m:
-            summary[k] = m.group(1).strip()[:80]
-    return summary
+    except tomllib.TOMLDecodeError:
+        return {}, True
+
+    summary: dict[str, Any] = {}
+    for k in ("approval_policy", "sandbox_mode", "model_reasoning_effort"):
+        if k in data:
+            summary[k] = str(data[k])[:80]
+    hooks = data.get("hooks", {})
+    if isinstance(hooks, dict) and isinstance(hooks.get("state"), dict):
+        summary["hooks_state_count"] = len(hooks["state"])
+    return summary, False
 
 
 def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
@@ -396,9 +395,11 @@ def scan_settings_and_hooks(root: Path, include_home: bool) -> dict[str, Any]:
             "secret_hits": [],
         }
         if path.suffix.lower() == ".toml":
-            meta = _parse_toml_summary(text)
+            meta, parse_error = _parse_toml_summary(text)
             if meta:
                 entry["codex_config"] = meta
+            if parse_error:
+                entry["parse_error"] = True
         else:
             try:
                 data = json.loads(text)
@@ -613,9 +614,8 @@ def scan_claude_logs(weeks: int) -> dict[str, Any]:
 
 CODEX_LOG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     *CLAUDE_LOG_PATTERNS,
-    ("codex_hook_denial", re.compile(r"(Command blocked by PreToolUse hook|permissionDecision[\"']?\s*[:=]\s*[\"']?deny|scope not verified)", re.I)),
-    ("codex_budget_block", re.compile(r"(TEST BUDGET|self[- ]imposed\s+(budget|cap|limit)|test[-_]budget\.py)", re.I)),
-    ("codex_claude_handoff", re.compile(r"\b(claude-opus|opus\s+5\.\d|claude\s+-p)\b", re.I)),
+    ("codex_hook_denial", re.compile(r"(Command blocked by PreToolUse hook|permissionDecision[\"']?\s*[:=]\s*[\"']?deny)", re.I)),
+    ("codex_self_throttle", re.compile(r"\bself[- ]imposed\s+(budget|cap|limit|guardrail|sandbox)\b", re.I)),
 ]
 
 
@@ -628,13 +628,19 @@ def _normalize_codex_thread_id(raw: str) -> str:
 
 
 def scan_codex_logs(weeks: int, thread_id: str | None = None) -> dict[str, Any]:
+    target_id = _normalize_codex_thread_id(thread_id) if thread_id else None
     codex_dir = Path.home() / ".codex"
     search_dirs = [codex_dir / "sessions", codex_dir / "archived_sessions"]
     existing = [d for d in search_dirs if d.is_dir()]
     if not existing:
-        return {"found_dir": False, "thread_id": None, "scanned_files": 0, "hits": []}
+        return {
+            "found_dir": False,
+            "thread_id": target_id,
+            "scanned_files": 0,
+            "matched_files": [],
+            "hits": [],
+        }
 
-    target_id = _normalize_codex_thread_id(thread_id) if thread_id else None
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=weeks * 7)
     hits: list[dict[str, Any]] = []
     scanned_files = 0
@@ -830,8 +836,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: target path is not a directory: {root}", file=sys.stderr)
         return 2
 
-    include_codex_logs = bool(args.include_codex_logs or args.codex_thread)
-    normalized_thread = _normalize_codex_thread_id(args.codex_thread) if args.codex_thread else None
+    normalized_thread: str | None = None
+    if args.codex_thread is not None:
+        normalized_thread = _normalize_codex_thread_id(args.codex_thread)
+        if not normalized_thread:
+            print(f"Error: invalid --codex-thread value: {args.codex_thread!r}", file=sys.stderr)
+            return 2
+    include_codex_logs = bool(args.include_codex_logs or normalized_thread)
 
     report: dict[str, Any] = {
         "meta": {
